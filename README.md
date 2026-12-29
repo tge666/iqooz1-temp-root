@@ -454,3 +454,60 @@ Z1 的 cert2 规则同 v2339fa（MT6989）：
   1. 清 UFS 写保护（SCSI WRITE PROTECT，需要从设备发 SG_IO；rootd 目前没有 ioctl 命令，得给 g4z1
      加命令/写个能执行的小工具），然后把补丁 LK 写回真 `lk` 分区并还原 GPT 条目 → 恢复标准布局。
   2. 永久 root（KernelSU LKM 等）。
+
+---
+
+## 12. UFS 安全写保护（SWP）配置块读取（2026-12-29 实测）
+
+### 12.1 为什么之前读不到
+
+- RPMB 的 SECURITY PROTOCOL(0xEC) 必须发给 **RPMB W-LU**（scsi `0:0:0:49476`，LUN 0xC4），
+  发给 sdc 的 LUN 2 只会得到 `ILLEGAL REQUEST / INVALID FIELD IN CDB`。
+- 内核没编 `CONFIG_CHR_DEV_SG` / `CONFIG_BLK_DEV_BSG`（无 /dev/sg*、无 bsg 类），用户态没有打到 W-LU 的路。
+- `/dev/rpmb0`（MTK `drivers/char/rpmb`，Trustonic 路径 `CONFIG_TRUSTONIC_TEE_SUPPORT=y`）只开放
+  READ_DATA / WRITE_DATA / PROGRAM_KEY，发不了 SEC_CONF_READ(0x0007)。
+
+### 12.2 办法：手搓内核模块 `tools/z1swp.c`（+ `tools/z1swp_build.py`）
+
+模块 init 里调：`rdev = ufs_mtk_rpmb_get_raw_dev()`；
+`rpmb_cmd_seq(rdev, cmds, 2)`（裸帧接口，不做请求类型校验），
+`cmds[0].flags=1`(OUT 请求帧) + `cmds[1].flags=0`(IN 响应帧)。
+
+关键点（踩坑后确认）：
+
+- **帧缓冲必须 kzalloc**（用 `rpmb_alloc_frames()`）：放模块 `.bss`（vmalloc）会在
+  `ufshcd_queuecommand → scsi_dma_map → __swiotlb_map_sg_attrs` 里 cache 维护缺页 panic。
+- **`block_count` 必须 = 0x0001**（BE），否则设备返回 `result=0x0001`(General failure)；
+  请求帧 `req_resp=0x0007`(BE)、`data[0]=LUN`。响应 `req_resp` 是响应类型 `0x0700`，`result=0x0000` 为成功。
+- MODVERSIONS 绕过：加一个假的 `__versions` 段（1 个 64B 假条目）→ `index.vers!=0`，
+  4.14 的 `check_version` 找不到 `module_layout` 只 `pr_warn_once` 放行；
+  不引用任何内核导出符号（函数地址从 `/proc/kallsyms` 取，`kptr_restrict` 可写 0，每次重启 KASLR 会变）。
+- `struct module` 布局（4.14.186+，对 `do_init_module`/`SyS_delete_module`/`module_enable_ro`
+  反汇编核对过）：`state=0x0,name=0x18,init=0x160,core_layout=0x180,init_layout=0x1d0,kallsyms=0x270,exit=0x310`，
+  sizeof=0x340，`core_layout` 对齐 64；`vermagic=4.14.186+ SMP preempt mod_unload modversions aarch64`。
+- arm64 `module_frob_arch_sections` 强制要求 `.plt` 和 `.init.plt` 两个段存在（可以为空）。
+- init 返回 -5 让加载失败自动卸载（打印完就走，设备上不留模块）。
+
+### 12.3 读出来的内容
+
+响应 `data[256]`：`data[0]=LUN`，`data[1]=DATA LENGTH`（16=1 条, 32=2 条），条目从 `data[16]` 起，16 字节/条：
+`byte0 = WPF(bit0) | (WPT(bits1-2)<<1)`（WPT: 0=NV, 1=P, 2=NV-AWP）；
+`bytes 4-11 = 起始 LBA (BE u64)`，`bytes 12-15 = 长度 (BE u32, 4K 块数)`；`addr=0,len=0` = 整 LUN（U-Boot 的写法）。
+
+| LUN | 设备 | DATA LENGTH | 条目 |
+|---|---|---|---|
+| 0 | sda（UFS_BOOT 头，Boot LUN A，4MB） | 0x10 | 1 条：WPF=1 WPT=2(NV-AWP) addr=0 len=0 → 整 LUN 保护 |
+| 1 | sdb（Boot LUN B，4MB） | 0x10 | 1 条全 0（未启用） |
+| 2 | sdc（128GB 主 LUN） | 0x20 | 条目0：WPF=1 WPT=2(NV-AWP) addr=0x3b000 len=0x22b800 → **[241664, 2516991]**（sec1…super，含 lk/lk2/boot/dtbo/tee1/tee2/super）；条目1：WPF=1 WPT=2 addr=0x37800 len=0x800 → **[227328, 229375]**（seccfg） |
+| 3–7 | 不存在 | — | result=0x0009（无效 LUN） |
+
+RPMB write counter = `0x806f`。与 O_DIRECT「读原样→写回原位」探测的边界完全一致（Sense 7/ASC 0x27）。
+见 §10.1 的 dd page-cache 坑：要同步结果必须 O_DIRECT。
+
+### 12.4 结论
+
+- 条目是 **NV-AWP 型、WPF=1**（上电后仍保持/重新置位，冷重启验证过），要清除需要
+  **SEC_CONF_WRITE(0x0006) + 用 RPMB key 算的 HMAC**；key 只在 TEE（Trustonic）里，拿不到 → 清不了。
+- 这也解释了为什么解锁后 fastboot 刷 boot 当时 OKAY、后来 boot 又写不进（NV-AWP 上电重新置位）。
+- 所以维持现方案：GPT 的 `lk` 指向 logdump 里的补丁 LK（§11）。真 lk 分区（353920..370303）保持原厂。
+
