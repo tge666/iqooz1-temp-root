@@ -1,4 +1,4 @@
-# iQOO Z1 (PD1986) — 锁定 BL 下的内核临时 root（4.14 GhostLock 移植）
+# iQOO Z1 (PD1986 · PD1986_A_8.21.89 · Android 12 / OriginOS Ocean) — 锁定 BL 下的内核临时 root（4.14 GhostLock 移植）
 
 记录 2026-12-29 在 iQOO Z1 上实际跑通的一条路：**不解 BL、不刷分区、不改持久分区数据**，
 纯内核内存利用拿到 `uid=0` 的命令通道。**重启即失效**，每次重启要重跑。
