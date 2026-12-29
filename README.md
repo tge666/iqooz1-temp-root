@@ -511,3 +511,13 @@ RPMB write counter = `0x806f`。与 O_DIRECT「读原样→写回原位」探测
 - 这也解释了为什么解锁后 fastboot 刷 boot 当时 OKAY、后来 boot 又写不进（NV-AWP 上电重新置位）。
 - 所以维持现方案：GPT 的 `lk` 指向 logdump 里的补丁 LK（§11）。真 lk 分区（353920..370303）保持原厂。
 
+
+### 12.5 以后怎么更新 Magisk 镜像（boot 在 SWP 保护区里）
+
+- 内核里直接写 boot（dd / Magisk App「直接安装」）会被 UFS 返回 DATA PROTECT（§12.3 的 [241664,2516991] 覆盖了 boot 386688–411263）。
+- **但 fastboot 的 `flash:boot` 照样能写**：实测（WPF=1 时）把 boot 尾部 padding 的一个 0 改成 0xAA，
+  `flash:boot` 返回 OKAY → 重启后 `dd` 读 boot 分区该字节 = 0xAA；刷回原镜像后恢复 0x00。
+  （LK 的刷机路径自己处理了 SWP；RPMB write counter 在几次 fastboot 刷机期间涨了 15，疑似 LK 做了认证的 SEC_CONF_WRITE。）
+- 更新流程：Magisk App → 安装 → 「选择并修补一个文件」得到 `magisk_patched-*.img`
+  → `python tools/z1_fb_flash.py boot <magisk_patched.img> --reboot`（走 UsbDk fastboot，实测 OKAY）。
+  不要用「直接安装（推荐）」——它从 Android 里写 boot 会失败。
