@@ -1,7 +1,13 @@
-# iQOO Z1 (PD1986 · PD1986_A_8.21.89 · Android 12 / OriginOS Ocean) — 锁定 BL 下的内核临时 root（4.14 GhostLock 移植）
+# iQOO Z1 (PD1986 · PD1986_A_8.21.89 · Android 12 / OriginOS Ocean) — 4.14 内核临时 root → 解锁 BL
 
-记录 2026-12-29 在 iQOO Z1 上实际跑通的一条路：**不解 BL、不刷分区、不改持久分区数据**，
-纯内核内存利用拿到 `uid=0` 的命令通道。**重启即失效**，每次重启要重跑。
+记录 2026-12-29 在 iQOO Z1 上实际跑通的一整条路：
+
+1. **临时 root**（§1–§8）：锁定 BL 下不刷分区、纯内核内存利用拿到 `uid=0` 属性命令通道；**重启即失效**，每次重启要重跑。
+2. **用临时 root 解锁 BL**（§9–§11）：`em_enforce` 关 SELinux → 发现 UFS 写保护 → 打补丁 LK
+   （`veify unlock` 验签恒通过 + cert2 hash-override 过 preloader 验签）→ 写到 `logdump` 区，
+   「GPT 坍塌」重定向 `lk` 条目 → fastboot `veify unlock` → **BL 已解锁**
+   （`ro.boot.flash.locked=0` / `ro.boot.verifiedbootstate=orange` / `ro.boot.vbmeta.device_state=unlocked`）。
+3. **注意点**（含临时 root 漏到别人 task 的「漂移」情况）见 §10；解锁后的设备布局见 §11。
 
 设备：vivo iQOO Z1（`PD1986` / V1986A，MT6889 / 天玑 1000+），Android 12 / OriginOS
 Ocean（`PD1986_A_8.21.89`），内核 `4.14.186+`（`#1 SMP PREEMPT Wed Jan 28 2026`），
@@ -255,17 +261,196 @@ $NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android24-clang.c
 
 ```
 README.md
-bin/g4z1               # 已编译（aarch64, NDK clang -O2）
-src/g4_write_z1.c      # 主程序
-src/g3_layout_z1.h     # G3 布局几何（与 Y7s 相同）
-src/target_z1.h        # Z1 目标常量
-tools/rootd.py         # 主机端属性通道 CLI
-tools/z1calc.c         # mksh 做不了 64 位加减时用的小工具（add/sub）
+bin/g4z1                 # 已编译（aarch64, NDK clang -O2）
+src/g4_write_z1.c        # 主程序
+src/g3_layout_z1.h       # G3 布局几何（与 Y7s 相同）
+src/target_z1.h          # Z1 目标常量
+tools/rootd.py           # 主机端属性通道 CLI
+tools/z1calc.c           # mksh 做不了 64 位加减时用的小工具（add/sub）
+tools/wh.py              # rootd writehex 小工具（em_enforce=0 等）
+tools/z1_lk_build.py     # 生成补丁 LK 容器（verify 补丁 + cert2 hash-override）
+tools/z1_gpt_redirect.py # GPT 重定向（lk 条目 → logdump）+ 重算主/备 CRC
+tools/z1_unlock.py       # UsbDk 直连 fastboot：probe / unlock（veify unlock）
+tools/pc_usbdk.py        # UsbDk ctypes 绑定（取自 v2339fa-unlock-and-root, MIT）
 ```
 
-## 8. 已知限制
+## 8. 已知限制（临时 root 部分）
 
 - 临时 root，**重启失效**；每个 boot 要重跑一遍 5 步（约 2–3 分钟）。
 - 只验证到 `uid=0` + 属性命令通道；KernelSU LKM 未移植验证。
 - 5 个 keeper 进程驻留且不能杀；长时间跑不保证绝对稳定，建议拿到 root 后尽快做正事。
 - `cred` 的 `gid` 等字段因 randstruct 不按标准偏移，别直接依赖 `/proc/status` 的 Gid 列。
+
+---
+
+## 9. 从临时 root 到解锁 BL（2026-12-29 实测）
+
+### 9.0 结果
+
+```
+ro.boot.flash.locked        = 0
+ro.boot.verifiedbootstate   = orange
+ro.boot.vbmeta.device_state = unlocked
+```
+
+fastboot 里：`getvar:unlocked` no→yes，`secure` yes→no，`warranty` yes→no。
+解锁后 LK 自己清 /data（首次启动要求清除数据/恢复出厂），解锁状态写进 seccfg/RPMB，重启保持。
+重启后再验：`flash.locked=0`、`verifiedbootstate=orange`、`sys.boot_completed=1`。
+
+完整链路：
+
+```
+临时 root（5 发 g4z1）→ rootd
+   → 写 /sys/fs/selinux/em_enforce = 0（SELinux 变 Permissive）
+   → 发现 UFS 写保护（lk/lk2/boot 写不进）
+   → 打补丁 LK（thumb 补丁 + cert2 hash-override）并生成 64MB 镜像
+   → 写到 logdump 区（不受写保护）
+   → 改 GPT：lk 条目指向 logdump 范围（主+备，重算 CRC）
+   → 重启（preloader 加载并验签通过补丁 LK）
+   → adb reboot bootloader → UsbDk 直连 fastboot
+   → download 0x280 零字节 + `veify unlock` → OKAY
+   → getvar unlocked=yes → 正常重启 → 清数据 → 已解锁
+```
+
+### 9.1 关键发现 1：vivo 的 `em_enforce` 节点（SELinux 绕过）
+
+- 向 `/sys/fs/selinux/enforce` 写 `0` 被拒（init 域没有 `SECURITY__SETENFORCE`）。
+- 但 `selinuxfs` 下有一个 vivo/MTK 加的节点 **`/sys/fs/selinux/em_enforce`**，写 `0` 不需要该权限：
+  ```
+  rootd: writehex /sys/fs/selinux/em_enforce 0 1   # 写一字节 ASCII "0"
+  ```
+  之后 `enforce` 也读成 0、`getenforce` → `Permissive`。
+- permissive 之后：`/sys/fs/selinux/policy` 可读（之前 13）；但 `/proc/kallsyms` 仍
+  `kptr_restrict=2`；而且 **`/dev/block/sdc47`（lk）的 open 还是 EACCES 13** —— 说明那个
+  EACCES 不是 SELinux，是厂商内核钩子。
+- 每次重启恢复 Enforcing，需要重做。
+
+### 9.2 关键发现 2：UFS 设备的写保护（SCSI DATA PROTECT）
+
+- 写 `sdc48`（lk2）/整盘的 lk 区域：`write()` 先返回成功、**回读看到的只是 page cache**；
+  `sync`/drop_caches 后是旧数据，dmesg：
+  ```
+  sd 0:0:0:2: [sdc] tag#0 Sense Key : 0x7 [current]
+  sd 0:0:0:2: [sdc] tag#0 ASC=0x27 ASCQ=0x0
+  print_req_error: critical target error, dev sdc, sector ...
+  ```
+  → **Sense Key 0x7 = DATA PROTECT，ASC 0x27 = Write Protected**，UFS 设备级拒绝。
+- 范围：lk、lk2、boot 对应 LBA（实测 sdc47/sdc48/sdc49 区域都拒写）；misc 等其它分区可写
+  （实测写 misc 尾部 4 字节、drop caches 后读回 OK）。
+- **解锁后依然生效**（解锁后重启再试，lk 原分区依旧 `critical target error`，内容不变）。
+- preloader 里有 `Clear UFS_LU_BOOT1/2/USER write protect` / RPMB `Secure Write Protect Conf Block`
+  / `RPMB partition = %d, wp_type = %d, blknr, blkcnt` 字符串 → 写保护来自 RPMB 里的
+  Secure Write Protect 配置，由 preloader 每 boot 设置/同步。
+- 结论：酷安 V5「写 lk2 分区」的路子在本机走不通（lk2 也被写保护）→ 改成写**不受写保护的
+  暂存分区**（`logdump`，正好 16384 个 4K 块 = 64MB = lk 同大），再改 GPT 把 `lk` 指过去。
+
+### 9.3 LK 分析（Thumb-2，装载基址 0x4c400000）
+
+- LK 容器（`lk`/`lk2` 分区镜像，64MB）：子镜像 `lk` 载荷 1298148B（容器 0x200..0x13d0e4）、
+  cert1 @0x13d0f0（1697B）、cert2 @0x13d9a0（933B）、`lk_main_dtb` @0x13df50、它自己的 cert1/cert2。
+  （VA = 0x4c400000 + 载荷内偏移）
+- fastboot 的 `veify unlock` 命令 handler = `fb_do_verify` @ **0x4c4308a0**：
+  - `strncmp(r0+1, "unlock", 6)==0` → `bl 0x4c4306bc`（authorization verify）→ 返回 r4
+  - `clz / lsrs #5` 得 `(r4==0)?1:0` → 写 `g_verify_unlock_state`（静态 bss 0x4c545eea）
+  - 成功（r4==0）→ `movs r0,#0; bl 0x4c46faf4`（seccfg 解锁函数，内部打印 "unlocked" /
+    "seccfg not found"）→ 回 OKAY
+  - 失败 → 打印 "verify fail"
+- `0x4c4306bc` 的唯一调用点就是 `0x4c4308e8` → 把它入口改成 `movs r0,#0; bx lr`
+  （`00 20 70 47`）即可让 `veify unlock` 恒通过。
+  - 位置：载荷偏移 `0x306bc`（容器偏移 `0x308bc`），原字节 `2d e9 f0 4f`（`push.w {…,lr}`）。
+  - 找调用点：Thumb-2 BL 编码扫描（目标 = `0x4c4306bc` 的只有这一处）。
+
+### 9.4 cert2 hash-override（preloader 验签）
+
+Z1 的 cert2 规则同 v2339fa（MT6989）：
+- OID **2.16.886.2454.2.1** = `SHA-256(镜像数据，补 0 到 16 字节对齐)`；
+- OID **2.16.886.2454.2.4** = `SHA-256(512 字节镜像头)`。
+
+改完载荷后（工具 `tools/z1_lk_build.py`）：
+1. `hh = sha256(512B 头)`、`ih = sha256(payload 补零到 16 对齐)`；
+2. 在**未改动的已签名 cert2** 前面插入 90 字节 DER `[0]` 块（`a0 58 …`：OID 2.4 + BIT STRING(hh)，
+   OID 2.1 + BIT STRING(ih)）→ 验签器按 OID 找哈希时取到第一个（这个块），签名仍对原 cert2；
+3. cert2 头的 dsize `933 → 1023`，其后内容整体后移 80 字节（align16(1023)=1024、原 944），
+   容器总长 64MB 不变（尾部截掉 80 字节）；
+4. 容器里 `lk_main_dtb` 及其 cert1/cert2 平移后仍各自哈希一致（cert_fields 校验通过）。
+
+实测：改 GPT 后 preloader 接受了这个容器并正常启动 → override 生效。
+
+### 9.5 写入与 GPT 重定向（「GPT 坍塌」）
+
+1. `adb push lk_patched.bin /data/local/tmp/`（64MB）。
+2. 先按 §9.1 关 SELinux，再用 rootd `chmod /dev/block/sdc 0666`（之后 adb shell 的 dd 可直接用）。
+3. 把补丁镜像写到 `logdump` 区（LBA 185506，offset 759,832,576）：
+   ```sh
+   adb shell 'dd if=/data/local/tmp/lk_patched.bin of=/dev/block/sdc bs=4096 seek=185506 conv=notrunc'
+   ```
+   logdump = 16384 个 4K 块 = 64MB，不受 UFS 写保护（实测无 critical target error）。
+4. 改 GPT：entry 46（`lk`）的 first_lba/last_lba ← entry 17（`logdump`）的 `185506..201889`；
+   重算 entries CRC32（写回 header +0x58）与 header CRC32（+0x10，算前先清零，覆盖头 92 字节）。
+   主 GPT（LBA1 头 / LBA2 条目）和备份 GPT（LBA 31240191 头 / 31240184 条目）都要改。
+   工具：`tools/z1_gpt_redirect.py`。
+5. 写回（`dd bs=4096 seek=1/2/31240191/31240184 conv=notrunc`），sync + drop_caches 回读校验。
+6. 重启 → preloader 读 GPT 的 `lk` → 从 logdump 读补丁 LK → 验签过 → 运行补丁 LK。
+
+### 9.6 fastboot `veify unlock`
+
+- `adb reboot bootloader` → UsbDk 看到 `0E8D:201C`（等 ~20s PnP 稳定）→ redirect
+  → fastboot 接口 class `0xFF`/subclass `0x42`/protocol `0x03`，bulk OUT `0x01` / IN `0x81`，
+  **裸帧**（无 "host"+len 头）。
+- 探测：`getvar:unlocked`=no、`secure`=yes、`product`=k6889v1_64、`slot-count`=0、`serialno`=…
+- `download:00000280` → `DATA` → 发 0x280 字节零 → `OKAY`
+- `veify unlock` → **`OKAY`**
+- `getvar:unlocked` → **yes**、`secure` → no、`warranty` → no
+- 工具：`python tools/z1_unlock.py unlock`（`python tools/z1_unlock.py` 只读探测后 reboot）。
+
+### 9.7 解锁之后
+
+- `reboot` 回 Android：解除加密的 /data 因为解锁被清空，首次启动要求清除数据/恢复出厂，然后进系统。
+- 恢复后：`ro.boot.flash.locked=0`、`ro.boot.verifiedbootstate=orange`、`vbmeta.device_state=unlocked`。
+- 解锁状态在 seccfg/RPMB，重启保持。
+
+---
+
+## 10. 注意点 / 踩坑
+
+### 10.1 临时 root 的「漂移」（leak 指到别人的 task）
+
+- phase1 泄漏的是 `init_task.tasks` 链表**尾节点**的地址。开机初期系统还在不断 fork，
+  尾节点很可能是别人的线程：实测抓到过 `Dns_100_*` 线程
+  （payload → task_struct `0xfffffff5bdc53e00`，读 comm 得到 `Dns_100_`，不是 `y7s<pid>`）。
+- 漂移时后续 F5/F6 会把 pid1 的 cred 指针写到那个线程上 → 不会出现 `i7rootd`
+  （它的 act 线程轮询 `getuid()` 永远不到 0）；设备不崩（那个线程白得一个 root cred），重跑 phase1 即可。
+- **判断方法**：phase1 后用 `--wptr <task+0x7d8> 0xffffff800a31cb40 --rawx` 读 comm，
+  payload 必须等于日志里的 `y7s<pid>`；不对 = 漂移，等系统静下来（uptime 更久）重来。
+- 第一次实测就是漂移：同一 boot 内改到 uptime ~8 分钟后重跑 phase1，读 comm 得到 `y7s5831` 才继续。
+- **安静窗口**：phase1 的 setsp 采样要安静环境（设备上 `( sleep 55 >/dev/null 2>&1 & )`，主机
+  `sleep 66` 期间不碰设备）。
+- 另一次：phase1 正常之后发下一发时设备直接重启（原因未完全定位，可能和烧掉的窗口/残留 keeper 有关）。
+  重启不丢解锁状态，重跑整条链即可。
+- 每次调用都会留一个 resident keeper（不能 kill）；重跑会越积越多；重启清空。
+- 读 comm 的副作用：`--wptr A slot --rawx` 还会把 slot 写进 `A+8`（comm 后半段），无害。
+
+### 10.2 其它
+
+- **page cache 欺骗**：dd 写块设备后，立即回读会看到「缓存里的新值」；要 `sync` + drop_caches
+  后再读；写失败（UFS WP）看 dmesg 的 `critical target error`。
+- `/dev/block/sdc47`（lk）open EACCES 与 SELinux 无关（permissive 后仍 13）；走 `/dev/block/sdc` 整盘偏移。
+- 解锁后**不要 OTA / 不要线刷整机包 / 不要动 GPT / 不要回锁**：
+  `lk` 条目现在指向 `logdump`，OTA/刷机会写这块区域或用原厂 LK 覆盖它。
+- 解锁会清 /data：g4z1 等需要重推（本次实测 wipe 后 g4z1 不在了）。
+- 每次重启 SELinux 回到 Enforcing，要重做 `em_enforce=0`。
+
+---
+
+## 11. 当前设备布局（解锁后）与待办
+
+- GPT（主 + 备）：entry 46（`lk`）first_lba=185506、last_lba=201889（= logdump 范围）；
+  entries CRC = `0x115a9c2c`。
+- 真正的 lk 分区（353920..370303）内容仍是**原厂 LK**（UFS 写保护没解除，解锁后依然写不进）。
+- logdump 区（185506..201889）= 补丁后 64MB LK 容器（含末尾零填充），sha256
+  `443abd44416fb8fb61b1425290156703f448a75dcb8ee25d99641f5a36b28d18`。
+- 启动链路：preloader 读 GPT → `lk` → logdump → 验签（override 哈希）→ 运行补丁 LK。
+- 待办（可选）：
+  1. 清 UFS 写保护（SCSI WRITE PROTECT，需要从设备发 SG_IO；rootd 目前没有 ioctl 命令，得给 g4z1
+     加命令/写个能执行的小工具），然后把补丁 LK 写回真 `lk` 分区并还原 GPT 条目 → 恢复标准布局。
+  2. 永久 root（KernelSU LKM 等）。
