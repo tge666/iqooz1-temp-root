@@ -534,7 +534,7 @@ RPMB write counter = `0x806f`。与 O_DIRECT「读原样→写回原位」探测
 - 条目是 **NV-AWP 型、WPF=1**（上电后仍保持/重新置位，冷重启验证过），要清除需要
   **SEC_CONF_WRITE(0x0006) + 用 RPMB key 算的 HMAC**；key 只在 TEE（Trustonic）里，拿不到 → 清不了。
 - 这也解释了为什么解锁后 fastboot 刷 boot 当时 OKAY、后来 boot 又写不进（NV-AWP 上电重新置位）。
-- 所以维持现方案：GPT 的 `lk` 指向 logdump 里的补丁 LK（§11）。真 lk 分区（353920..370303）保持原厂。
+- 所以解锁阶段改走 GPT 重定向（§9.5）；**2026-12-30 已把 GPT 还原并跑回原厂 LK（§11.1）**，SWP 不影响解锁/root。
 
 
 ### 12.5 以后怎么更新 Magisk 镜像（boot 在 SWP 保护区里）
@@ -546,3 +546,37 @@ RPMB write counter = `0x806f`。与 O_DIRECT「读原样→写回原位」探测
 - 更新流程：Magisk App → 安装 → 「选择并修补一个文件」得到 `magisk_patched-*.img`
   → `python tools/z1_fb_flash.py boot <magisk_patched.img> --reboot`（走 UsbDk fastboot，实测 OKAY）。
   不要用「直接安装（推荐）」——它从 Android 里写 boot 会失败。
+
+
+---
+
+## 13. 与 vivo Y35 的 LK 栈溢出（`oem getinfo`）对比：Z1 不适用（2026-12-30 实测）
+
+vivo Y35（PD2230，13.0.23.18.W10）的 LK 有个 `oem getinfo  ` 命令，handler 用 `strcpy` 把参数拷到栈上
+（44 字节到 saved LR），可以覆盖返回地址跳到「写 seccfg lock_state=3」的 gadget，纯原厂 LK 就能解锁。
+在 Z1 上核对同款手段（静态 + fastboot 实测）：
+
+**静态**（原厂 LK，`lk2_split/lk.bin`，基址 `0x4c400000`）：
+- 整份 lk.bin 里 **没有 `oem getinfo` 字符串**（`b'oem getinfo'` 0 命中）。
+- fastboot 注册表（`fastboot_init` @ `0x4c42daa0` 一带）注册的命令：
+  `download:`、`getinfo`、`dumpinfo`、`veify`、`verify`、`oem p2u`、`oem dump_pllk_log`、`oem off-mode-charge`、
+  `oem get_socid`、`oem scp_status`、`oem scp_log_thru_ap_uart`、`oem usb2jtag`、`oem bspdebug `、
+  `oem ultraflash:`、`oem ultraflash_en`、`oem printk-ratelimit`、`oem reboot-edl/bootloader/recovery/fastboot`、
+  `oem memtest`、`continue` 等 —— 没有 Y35 的入口。
+
+**fastboot 实测**（`adb reboot bootloader` → `0e8d:201c`；LK 戳 `k6889v1_64-13a7321-20240222114053-20260128173721`；
+裸 bulk OUT `0x01` / IN `0x81`）：
+
+| 发送 | 返回 |
+|---|---|
+| `getvar:version-bootloader` | `OKAYk6889v1_64-13a7321-20240222114053-20260128173721` |
+| `getvar:unlocked` / `secure` | `OKAYyes` / `OKAYno` |
+| `oem getinfo  ` + 35×`A`（Y35 Ctrl35 载荷） | `FAILunknown command` |
+| `getinfo`（空参） | `DATASIZE00000000` |
+| `getinfo ` + 20×`A` | `DATASIZE00000000`（和空参一样，没崩） |
+| `dumpinfo` | `FAILdata invalid size` |
+| `oem get_socid` | `INFOdump socid…INFO…INFO87F23034…INFO85D02D12…INFOfinish dumpOKAY` |
+| `continue` | `OKAY`（回系统） |
+
+结论：Z1 没有 Y35 那种 `oem getinfo` 栈溢出，「第二种解锁方式」不成立；
+Z1 的解锁仍走 §9 的临时 root + 补丁 LK + `veify unlock` 路径（且如 §11.1 现在已还原原厂 LK、解锁保持）。
