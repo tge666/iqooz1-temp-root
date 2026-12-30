@@ -1,4 +1,4 @@
-# iQOO Z1 (PD1986 · PD1986_A_8.21.89 · Android 12 / OriginOS Ocean) — 4.14 内核临时 root → 解锁 BL
+# iQOO Z1 (PD1986 · PD1986_A_8.21.29 · Android 12 / OriginOS Ocean) — 4.14 内核临时 root → 解锁 BL
 
 记录 2026-12-29 在 iQOO Z1 上实际跑通的一整条路：
 
@@ -8,9 +8,13 @@
    「GPT 坍塌」重定向 `lk` 条目 → fastboot `veify unlock` → **BL 已解锁**
    （`ro.boot.flash.locked=0` / `ro.boot.verifiedbootstate=orange` / `ro.boot.vbmeta.device_state=unlocked`）。
 3. **注意点**（含临时 root 漏到别人 task 的「漂移」情况）见 §10；解锁后的设备布局见 §11。
+4. **已还原原厂 LK**（2026-12-30，§11.1）：把 GPT 的 `lk` 条目改回原区间即可（不写 LK），解锁状态在 seccfg，重启后仍是 orange/locked=0。
+5. **Windows 11 上 UsbDk 可能出问题**：实测裸 fastboot 时 `UsbDk_StartRedirect` 会卡死不返回、把驱动状态弄坏
+   （`sc stop UsbDk` 报 1052 停不掉，卡死的进程杀不掉，只能重启电脑）。**最好在 Linux 下用 libusb 直接跑**
+   （PVE 主机 / Ubuntu 都行：`libusb-1.0.so.0` + ctypes/ pyusb，bulk OUT 0x01 / IN 0x81，几秒就完成）；Windows 上能用但别长时间折腾。
 
 设备：vivo iQOO Z1（`PD1986` / V1986A，MT6889 / 天玑 1000+），Android 12 / OriginOS
-Ocean（`PD1986_A_8.21.89`），内核 `4.14.186+`（`#1 SMP PREEMPT Wed Jan 28 2026`），
+Ocean（`PD1986_A_8.21.29`），内核 `4.14.186+`（`#1 SMP PREEMPT Wed Jan 28 2026`），
 安全补丁 2024-02，BL 锁定（`ro.boot.flash.locked=1`、`ro.boot.vbmeta.device_state=locked`、
 `ro.boot.verifiedbootstate=green`、`ro.boot.secureboot_enable=1`），SELinux enforcing。
 `CONFIG_USER_NS=0`，所以不需要 user namespace 的通用链不可用。
@@ -274,6 +278,11 @@ tools/z1_unlock.py       # UsbDk 直连 fastboot：probe / unlock（veify unlock
 tools/pc_usbdk.py        # UsbDk ctypes 绑定（取自 v2339fa-unlock-and-root, MIT）
 ```
 
+> ⚠️ **Windows 11 跑 UsbDk 的注意点（实测踩坑）**：`UsbDk_StartRedirect` 可能卡死不返回
+> （本次在 Windows 11 上反复出现），之后所有 UsbDk 调用都返回拒绝访问，`sc stop UsbDk` 报 1052 停不掉，
+> 卡在里面的 python 进程杀不掉（要等它自己退出），只能重启电脑。**推荐在 Linux 下直接 libusb 裸发**
+> （`libusb-1.0.so.0`，bulk OUT 0x01 / IN 0x81，无 "host"+len 头），几行 ctypes 就够，稳定且快。
+
 ## 8. 已知限制（临时 root 部分）
 
 - 临时 root，**重启失效**；每个 boot 要重跑一遍 5 步（约 2–3 分钟）。
@@ -394,7 +403,7 @@ Z1 的 cert2 规则同 v2339fa（MT6989）：
 
 ### 9.6 fastboot `veify unlock`
 
-- `adb reboot bootloader` → UsbDk 看到 `0E8D:201C`（等 ~20s PnP 稳定）→ redirect
+- `adb reboot bootloader` → UsbDk 看到 `0E8D:201C`（等 ~20s PnP 稳定）→ redirect（Windows 的 UsbDk 可能卡死，见 §7 的 ⚠️；Linux 下 libusb 直接开设备即可）
   → fastboot 接口 class `0xFF`/subclass `0x42`/protocol `0x03`，bulk OUT `0x01` / IN `0x81`，
   **裸帧**（无 "host"+len 头）。
 - 探测：`getvar:unlocked`=no、`secure`=yes、`product`=k6889v1_64、`slot-count`=0、`serialno`=…
@@ -442,18 +451,34 @@ Z1 的 cert2 规则同 v2339fa（MT6989）：
 
 ---
 
-## 11. 当前设备布局（解锁后）与待办
+## 11. 当前设备布局与待办
 
-- GPT（主 + 备）：entry 46（`lk`）first_lba=185506、last_lba=201889（= logdump 范围）；
-  entries CRC = `0x115a9c2c`。
-- 真正的 lk 分区（353920..370303）内容仍是**原厂 LK**（UFS 写保护没解除，解锁后依然写不进）。
-- logdump 区（185506..201889）= 补丁后 64MB LK 容器（含末尾零填充），sha256
-  `443abd44416fb8fb61b1425290156703f448a75dcb8ee25d99641f5a36b28d18`。
-- 启动链路：preloader 读 GPT → `lk` → logdump → 验签（override 哈希）→ 运行补丁 LK。
-- 待办（可选）：
-  1. 清 UFS 写保护（SCSI WRITE PROTECT，需要从设备发 SG_IO；rootd 目前没有 ioctl 命令，得给 g4z1
-     加命令/写个能执行的小工具），然后把补丁 LK 写回真 `lk` 分区并还原 GPT 条目 → 恢复标准布局。
-  2. 永久 root（KernelSU LKM 等）。
+### 11.1 2026-12-30：已还原原厂 LK（标准 GPT，解锁保持）
+
+解锁后停在「GPT 重定向 → logdump 里的补丁 LK」状态，后来用**只改 GPT、不写 LK** 的方式还原：
+
+1. 读当前主/备 GPT（`/dev/block/sdc` 4K 扇区：主头 LBA1、主条目 LBA2..5；备条目 LBA31240184..187、备头 LBA31240191）。
+2. entry 46（`lk`）的 first_lba/last_lba 改回原值 `353920..370303`；重算条目 CRC
+   （`0x115a9c2c` → `0xb7563fbf`）与主/备头 CRC（offset 16 清零后对前 92 字节 crc32）。
+3. `dd` 写回 4 个区域；回读 sha1 与重定向前的原件逐字节一致才重启（先备份到 PVE `/tmp/z1gpt/CUR_*`）。
+4. `adb reboot` → 38 秒开机。
+
+验证：`ro.boot.verifiedbootstate=orange`、`ro.boot.flash.locked=0`、`ro.boot.vbmeta.device_state=unlocked`，
+Magisk `su -c id` → `uid=0(root) … u:r:magisk:s0`。
+
+**为什么解锁能保持**：解锁状态在 **seccfg**（`/dev/block/sdc23`）偏移 `0xC`：解锁前 `01`(locked) → 解锁后 `03`(unlocked)；
+`veify unlock` 的处理函数最终 `bl 0x4c46faf4`，其 r0=0 分支 `movs r0,#3` → 调 seccfg 写锁状态，和 LK 补丁无关。
+LK 补丁只有 4 字节（`0x4c4306bc` → `movs r0,#0; bx lr`），只影响 fastboot 的 `veify unlock` 验签调用，不参与启动状态上报。
+所以原厂 LK 读同一份 seccfg 照样 unlocked。
+
+还原后的布局：entry 46 `lk` = 353920..370303（原厂 LK，从未被写过）；entry 17 `logdump` = 185506..201889。
+遗留：logdump 区里仍有当时写入的 64MB 补丁 LK 容器（sha256 `443abd44416fb8fb61b1425290156703f448a75dcb8ee25d99641f5a36b28d18`），
+无害、以后可被覆盖。紧急回退用的重定向 GPT 备份在 PVE `/tmp/z1gpt/CUR_*`（crc `0x115a9c2c`）。
+
+### 11.2 待办（可选）
+
+1. 解 UFS 写保护（纯研究；解锁与 root 都不依赖它）。
+2. 后续持久 root 维护（Magisk 镜像刷写见 §12.5）。
 
 ---
 
